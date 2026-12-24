@@ -1,0 +1,9 @@
+# 开发期测试工具编译产物
+tests/*.exe
+tests/*.pdb
+*.pdb
+
+# 本地临时文件
+*.tmp
+*.bak
+*.log
