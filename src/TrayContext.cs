@@ -31,6 +31,7 @@ namespace MouseLens
         private NotifyIcon _notifyIcon;
         private readonly LensOverlay _lens;
         private readonly System.Windows.Forms.Timer _paintTimer;
+        private readonly System.Windows.Forms.Timer _guardTimer;
         private readonly System.Windows.Forms.Timer _saveTimer;
         private readonly System.Windows.Forms.Timer _startupTimer;
 
@@ -77,6 +78,10 @@ namespace MouseLens
             _paintTimer = new System.Windows.Forms.Timer();
             _paintTimer.Interval = 15;
             _paintTimer.Tick += OnPaintTick;
+
+            _guardTimer = new System.Windows.Forms.Timer();
+            _guardTimer.Interval = 80;
+            _guardTimer.Tick += delegate { _lens.TickEnvironment(); };
 
             _saveTimer = new System.Windows.Forms.Timer();
             _saveTimer.Interval = 650;
@@ -302,6 +307,7 @@ namespace MouseLens
             _hooks.Install(_messageWindow.Handle);
             _lastFrameMs = -1000;
             _paintTimer.Start();
+            _guardTimer.Start();
             UpdateMenuTexts();
 
             Native.POINT cursor;
@@ -317,6 +323,7 @@ namespace MouseLens
             _lens.Hide();
             _hooks.Uninstall();
             _paintTimer.Stop();
+            _guardTimer.Stop();
             SaveNow();
             UpdateMenuTexts();
             Logger.Info("Lens hidden.");
@@ -447,6 +454,7 @@ namespace MouseLens
             {
                 // Suspend global input handling while a dialog is open: lens actions must not fire
                 // and hotkey boxes must be able to capture combinations already registered by us.
+                _guardTimer.Stop();
                 _hooks.Suspended = true;
                 _hotkeyHook.Suspended = true;
                 _lensWasVisibleBeforeDialog = _lens.Visible;
@@ -486,6 +494,8 @@ namespace MouseLens
                 {
                     UpdateMenuTexts();
                 }
+                if (_lens.Visible) _guardTimer.Start();
+                else _guardTimer.Stop();
             }
         }
 
@@ -671,6 +681,7 @@ namespace MouseLens
                 }
                 _lastFrameMs = -1000;
                 _paintTimer.Start();
+                if (!inDialog && _lens.Visible) _guardTimer.Start();
             }
 
             UpdateMenuTexts();
@@ -690,6 +701,7 @@ namespace MouseLens
             Logger.Info("Exit requested.");
             SaveNow();
             _paintTimer.Stop();
+            _guardTimer.Stop();
             _saveTimer.Stop();
             _startupTimer.Stop();
             _hooks.Uninstall();
@@ -725,6 +737,7 @@ namespace MouseLens
             }
 
             try { _paintTimer.Stop(); } catch { }
+            try { _guardTimer.Stop(); } catch { }
             try { _saveTimer.Stop(); } catch { }
             try { _startupTimer.Stop(); } catch { }
             try { _hooks.Dispose(); } catch { }
@@ -744,6 +757,7 @@ namespace MouseLens
             if (_menu != null) { try { _menu.Dispose(); } catch { } }
             if (_menuFont != null) { try { _menuFont.Dispose(); } catch { } }
             if (_paintTimer != null) { try { _paintTimer.Dispose(); } catch { } }
+            if (_guardTimer != null) { try { _guardTimer.Dispose(); } catch { } }
             if (_saveTimer != null) { try { _saveTimer.Dispose(); } catch { } }
             if (_startupTimer != null) { try { _startupTimer.Dispose(); } catch { } }
             if (_lens != null) { try { _lens.Dispose(); } catch { } }

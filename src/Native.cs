@@ -317,6 +317,11 @@ namespace MouseLens
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
+        public const int DWMWA_CLOAKED = 14;
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hWnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
         [DllImport("user32.dll")]
         public static extern bool DestroyIcon(IntPtr hIcon);
 

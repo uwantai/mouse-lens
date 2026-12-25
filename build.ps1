@@ -152,6 +152,14 @@ if ($sources.Count -eq 0) {
     throw "src 目录下没有 C# 源文件。"
 }
 
+$FrameworkDir = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+$UiaClient = Join-Path $FrameworkDir 'WPF\UIAutomationClient.dll'
+$UiaTypes = Join-Path $FrameworkDir 'WPF\UIAutomationTypes.dll'
+$WindowsBase = Join-Path $FrameworkDir 'WPF\WindowsBase.dll'
+if (-not (Test-Path -LiteralPath $UiaClient) -or -not (Test-Path -LiteralPath $UiaTypes) -or -not (Test-Path -LiteralPath $WindowsBase)) {
+    throw "未找到 UI Automation 程序集：$UiaClient / $UiaTypes / $WindowsBase"
+}
+
 $cscArgs = @(
     '/nologo',
     '/target:winexe',
@@ -162,6 +170,9 @@ $cscArgs = @(
     '/r:System.Core.dll',
     '/r:System.Drawing.dll',
     '/r:System.Windows.Forms.dll',
+    "/r:$UiaClient",
+    "/r:$UiaTypes",
+    "/r:$WindowsBase",
     "/win32manifest:$Manifest",
     "/win32icon:$IconPath",
     "/out:$OutExe"

@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
+using System.Windows.Automation;
 using System.Windows.Forms;
 
 namespace MouseLens
@@ -62,6 +64,27 @@ namespace MouseLens
         private bool _captureFailed;
         private bool _presentErrorLogged;
         private bool _disposed;
+
+        // Windows 11 Start menu lives in a higher z-order band (6) than normal topmost windows.
+        // When it covers the lens, dock the lens beside the Start menu panel (and scale the
+        // viewport down only if the free side strip is too small) instead of fighting z-order.
+        private float _dockFactor = 1f;
+        private bool _lastDocked;
+        private int _lastLensLeft;
+        private int _lastLensTop;
+        private Bitmap _frozenFrame;
+        private bool _frozenAnchorValid;
+        private int _frozenAnchorLensLeft;
+        private int _frozenAnchorLensTop;
+        private int _frozenAnchorCenterX;
+        private int _frozenAnchorCenterY;
+        private IntPtr _startMenuHwnd = IntPtr.Zero;
+        private bool _startMenuOpen;
+        private Rectangle _startMenuPanel = Rectangle.Empty;
+        private Rectangle _pendingStartMenuPanel = Rectangle.Empty;
+        private int _pendingPanelSamples;
+        private long _lastShellCheckMs = -10000;
+        private long _lastShellPanelQueryMs = -10000;
 
         // On-screen appearance editing (settings dialog live preview): pinned lens with draggable edges.
         private bool _editMode;
@@ -126,6 +149,14 @@ namespace MouseLens
             SetInteractive(false);
             _visible = true;
             _frozen = false;
+            _frozenAnchorValid = false;
+            DisposeFrozenFrame();
+            if (_dockFactor != 1f)
+            {
+                _dockFactor = 1f;
+                RebuildResources(_renderScale);
+            }
+            _lastDocked = false;
             _zoomBadgeUntil = DateTime.UtcNow.AddMilliseconds(1000.0);
             RenderFrame();
             Native.ShowWindow(_window.Handle, Native.SW_SHOWNOACTIVATE);
@@ -143,6 +174,14 @@ namespace MouseLens
             SetInteractive(false);
             _visible = false;
             _frozen = false;
+            _frozenAnchorValid = false;
+            DisposeFrozenFrame();
+            if (_dockFactor != 1f)
+            {
+                _dockFactor = 1f;
+                RebuildResources(_renderScale);
+            }
+            _lastDocked = false;
             _zoomBadgeUntil = DateTime.MinValue;
             Native.ShowWindow(_window.Handle, Native.SW_HIDE);
         }
@@ -156,9 +195,80 @@ namespace MouseLens
             {
                 // The paint timer stops while frozen, so do not leave a transient zoom badge on screen.
                 _zoomBadgeUntil = DateTime.MinValue;
+                _frozenAnchorValid = false;
+                DisposeFrozenFrame();
+
+                // Render one live frame (with frozen border/badge) and keep it as the frozen image.
+                RenderFrame();
+
+                Native.POINT cursor;
+                if (Native.GetCursorPos(out cursor))
+                {
+                    Native.RECT monitor;
+                    Native.RECT work;
+                    float scale;
+                    GetMonitorLayout(cursor, out monitor, out work, out scale);
+                    int fullW = Math.Max(1, (int)Math.Round(_lensWidth * scale));
+                    int fullH = Math.Max(1, (int)Math.Round(_lensHeight * scale));
+                    _frozenAnchorLensLeft = ClampLensAxis(cursor.X, monitor.Left, monitor.Right, fullW);
+                    _frozenAnchorLensTop = ClampLensAxis(cursor.Y, monitor.Top, monitor.Bottom, fullH);
+                    _frozenAnchorCenterX = _frozenAnchorLensLeft + fullW / 2;
+                    _frozenAnchorCenterY = _frozenAnchorLensTop + fullH / 2;
+                    _frozenAnchorValid = true;
+                }
+                if (_surface != null && _frozenAnchorValid)
+                {
+                    _frozenFrame = new Bitmap(_surface);
+                }
             }
-            RenderFrame();
+            else
+            {
+                _frozenAnchorValid = false;
+                DisposeFrozenFrame();
+                RenderFrame();
+            }
             return _frozen;
+        }
+
+        /// <summary>
+        /// Keeps a frozen lens visible when the Start menu opens/closes on top of it.
+        /// Called from a low-frequency UI timer (the paint timer is stopped while frozen).
+        /// </summary>
+        public void TickEnvironment()
+        {
+            if (_disposed || !_visible || _editMode) return;
+            if (!_frozen || !_frozenAnchorValid || _frozenFrame == null) return;
+
+            Native.POINT anchor;
+            anchor.X = _frozenAnchorCenterX;
+            anchor.Y = _frozenAnchorCenterY;
+            Native.RECT monitor;
+            Native.RECT work;
+            float scale;
+            GetMonitorLayout(anchor, out monitor, out work, out scale);
+
+            bool scaleChanged = Math.Abs(scale - _renderScale) > 0.01f;
+            if (scaleChanged) RebuildResources(scale);
+            RefreshShellOverlay(anchor, work, scale);
+
+            int lensLeft;
+            int lensTop;
+            bool docked;
+            bool rebuilt;
+            ResolvePlacement(_frozenAnchorCenterX, _frozenAnchorCenterY, monitor, work, scale, out lensLeft, out lensTop, out docked, out rebuilt);
+            if (scaleChanged || rebuilt || docked != _lastDocked || lensLeft != _lastLensLeft || lensTop != _lastLensTop)
+            {
+                RenderFrozenFrame(lensLeft, lensTop, docked);
+            }
+        }
+
+        private void DisposeFrozenFrame()
+        {
+            if (_frozenFrame != null)
+            {
+                _frozenFrame.Dispose();
+                _frozenFrame = null;
+            }
         }
 
         public void Configure(double minZoom, double maxZoom, double zoom, int lensWidth, int lensHeight, LensShape shape)
@@ -237,6 +347,10 @@ namespace MouseLens
             _editMode = true;
             _visible = true;
             _frozen = false;
+            _frozenAnchorValid = false;
+            DisposeFrozenFrame();
+            _dockFactor = 1f;
+            _lastDocked = false;
             _zoomBadgeUntil = DateTime.MinValue;
 
             _shape = shape == LensShape.RoundedRect ? LensShape.RoundedRect : LensShape.Circle;
@@ -627,6 +741,282 @@ namespace MouseLens
             return rect;
         }
 
+        private void GetMonitorLayout(Native.POINT point, out Native.RECT monitor, out Native.RECT work, out float scale)
+        {
+            scale = 0f;
+            monitor = new Native.RECT();
+            work = new Native.RECT();
+            IntPtr mon = Native.MonitorFromPoint(point, Native.MONITOR_DEFAULTTONEAREST);
+            if (mon != IntPtr.Zero)
+            {
+                Native.MONITORINFO info = new Native.MONITORINFO();
+                info.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO));
+                bool hasInfo = Native.GetMonitorInfo(mon, ref info);
+                uint dpiX = 0;
+                uint dpiY = 0;
+                try
+                {
+                    if (Native.GetDpiForMonitor(mon, 0, out dpiX, out dpiY) == 0 && dpiX > 0)
+                    {
+                        scale = dpiX / 96f;
+                    }
+                }
+                catch
+                {
+                    scale = 0f;
+                }
+                if (hasInfo)
+                {
+                    monitor = info.rcMonitor;
+                    work = info.rcWork;
+                }
+            }
+
+            if (scale < 0.5f)
+            {
+                using (Graphics sg = Graphics.FromHwnd(IntPtr.Zero))
+                {
+                    scale = sg.DpiX / 96f;
+                }
+            }
+            if (scale < 0.5f) scale = 1f;
+
+            if (monitor.Right <= monitor.Left || monitor.Bottom <= monitor.Top)
+            {
+                Screen screen = Screen.FromPoint(new Point(point.X, point.Y));
+                Rectangle b = screen.Bounds;
+                Rectangle wa = screen.WorkingArea;
+                monitor.Left = b.Left;
+                monitor.Top = b.Top;
+                monitor.Right = b.Right;
+                monitor.Bottom = b.Bottom;
+                work.Left = wa.Left;
+                work.Top = wa.Top;
+                work.Right = wa.Right;
+                work.Bottom = wa.Bottom;
+            }
+        }
+
+        // ---------- Start menu (higher z-order band) avoidance ----------
+
+        private void RefreshShellOverlay(Native.POINT point, Native.RECT work, float scale)
+        {
+            long nowMs = _clock.ElapsedMilliseconds;
+            if (nowMs - _lastShellCheckMs < 70) return;
+            _lastShellCheckMs = nowMs;
+
+            IntPtr h = Native.FindWindow("Windows.UI.Core.CoreWindow", "开始");
+            bool open = false;
+            if (h != IntPtr.Zero && Native.IsWindowVisible(h))
+            {
+                int cloaked = 0;
+                try
+                {
+                    Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out cloaked, sizeof(int));
+                }
+                catch
+                {
+                    cloaked = 0;
+                }
+                open = cloaked == 0;
+            }
+
+            if (open)
+            {
+                bool newlyOpen = !_startMenuOpen || h != _startMenuHwnd;
+                if (newlyOpen)
+                {
+                    _startMenuPanel = Rectangle.Empty;
+                    _pendingStartMenuPanel = Rectangle.Empty;
+                    _pendingPanelSamples = 0;
+                    _lastShellPanelQueryMs = -10000;
+                }
+
+                // The Start menu animates in (its UIA bounds grow/slide). Wait for two
+                // consecutive identical bounds before docking so the lens does not jump to a
+                // transient top strip and then get covered again.
+                long interval = _startMenuPanel.IsEmpty ? 90 : 500;
+                if (nowMs - _lastShellPanelQueryMs >= interval)
+                {
+                    _lastShellPanelQueryMs = nowMs;
+                    Rectangle q = QueryStartMenuPanel(h, work, scale);
+                    if (!q.IsEmpty)
+                    {
+                        if (!_pendingStartMenuPanel.IsEmpty && q == _pendingStartMenuPanel)
+                        {
+                            _pendingPanelSamples++;
+                        }
+                        else
+                        {
+                            _pendingStartMenuPanel = q;
+                            _pendingPanelSamples = 1;
+                        }
+                        if (_pendingPanelSamples >= 2 || _startMenuPanel.IsEmpty == false && _startMenuPanel == q)
+                        {
+                            _startMenuPanel = q;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                _startMenuPanel = Rectangle.Empty;
+                _pendingStartMenuPanel = Rectangle.Empty;
+                _pendingPanelSamples = 0;
+            }
+            _startMenuHwnd = h;
+            _startMenuOpen = open;
+        }
+
+        private Rectangle QueryStartMenuPanel(IntPtr hwnd, Native.RECT work, float scale)
+        {
+            Rectangle panel = Rectangle.Empty;
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(hwnd);
+                if (root != null)
+                {
+                    TreeWalker walker = TreeWalker.RawViewWalker;
+                    AutomationElement child = walker.GetFirstChild(root);
+                    int guard = 0;
+                    while (child != null && guard < 20)
+                    {
+                        try
+                        {
+                            System.Windows.Rect br = child.Current.BoundingRectangle;
+                            if (!br.IsEmpty && br.Width >= 120 && br.Height >= 120 &&
+                                br.Width < 8000 && br.Height < 8000)
+                            {
+                                Rectangle r = new Rectangle(
+                                    (int)Math.Round(br.X), (int)Math.Round(br.Y),
+                                    (int)Math.Round(br.Width), (int)Math.Round(br.Height));
+                                panel = panel.IsEmpty ? r : Rectangle.Union(panel, r);
+                            }
+                        }
+                        catch
+                        {
+                        }
+                        child = walker.GetNextSibling(child);
+                        guard++;
+                    }
+                }
+            }
+            catch
+            {
+                panel = Rectangle.Empty;
+            }
+
+            if (panel.IsEmpty)
+            {
+                // Fallback to the usual Windows 11 Start menu geometry.
+                int workW = work.Width;
+                int workH = work.Height;
+                int pw = Math.Max(200, Math.Min(workW - 40, (int)Math.Round(640 * scale)));
+                int ph = Math.Max(200, Math.Min(workH - 40, (int)Math.Round(726 * scale)));
+                int left = work.Left + (workW - pw) / 2;
+                int top = work.Bottom - (int)Math.Round(12 * scale) - ph;
+                panel = new Rectangle(left, top, pw, ph);
+            }
+            return panel;
+        }
+
+        private static long CenterDistanceSquared(Rectangle r, int cx, int cy)
+        {
+            long rcx = r.Left + r.Width / 2;
+            long rcy = r.Top + r.Height / 2;
+            long dx = rcx - cx;
+            long dy = rcy - cy;
+            return dx * dx + dy * dy;
+        }
+
+        private void ResolvePlacement(int desiredCenterX, int desiredCenterY, Native.RECT monitor, Native.RECT work,
+            float scale, out int lensLeft, out int lensTop, out bool docked, out bool rebuilt)
+        {
+            rebuilt = false;
+            int fullW = Math.Max(1, (int)Math.Round(_lensWidth * scale));
+            int fullH = Math.Max(1, (int)Math.Round(_lensHeight * scale));
+            int pad = ShadowPadForScale(scale);
+            int fullWinW = fullW + pad * 2;
+            int fullWinH = fullH + pad * 2;
+
+            int normalLeft = ClampLensAxis(desiredCenterX, monitor.Left, monitor.Right, fullW);
+            int normalTop = ClampLensAxis(desiredCenterY, monitor.Top, monitor.Bottom, fullH);
+            lensLeft = normalLeft;
+            lensTop = normalTop;
+            docked = false;
+            float targetFactor = 1f;
+
+            if (_startMenuOpen && !_startMenuPanel.IsEmpty)
+            {
+                Rectangle normalWin = new Rectangle(normalLeft - pad, normalTop - pad, fullWinW, fullWinH);
+                if (normalWin.IntersectsWith(_startMenuPanel))
+                {
+                    Rectangle workR = Rectangle.FromLTRB(work.Left, work.Top, work.Right, work.Bottom);
+                    Rectangle cut = Rectangle.Intersect(_startMenuPanel, workR);
+                    if (!cut.IsEmpty)
+                    {
+                        int minWin = pad * 2 + 40;
+                        Rectangle best = Rectangle.Empty;
+                        float bestF = 0f;
+                        int normalCx = normalLeft + fullW / 2;
+                        int normalCy = normalTop + fullH / 2;
+
+                        for (int i = 0; i < 4; i++)
+                        {
+                            Rectangle r;
+                            if (i == 0) r = Rectangle.FromLTRB(work.Left, work.Top, cut.Left, work.Bottom);
+                            else if (i == 1) r = Rectangle.FromLTRB(cut.Right, work.Top, work.Right, work.Bottom);
+                            else if (i == 2) r = Rectangle.FromLTRB(work.Left, work.Top, work.Right, cut.Top);
+                            else r = Rectangle.FromLTRB(work.Left, cut.Bottom, work.Right, work.Bottom);
+
+                            if (r.Width < minWin || r.Height < minWin) continue;
+                            float fw = (r.Width - pad * 2) / (float)fullW;
+                            float fh = (r.Height - pad * 2) / (float)fullH;
+                            float f = Math.Min(1f, Math.Min(fw, fh));
+                            if (f < 0.25f) continue;
+
+                            if (best.IsEmpty || f > bestF + 0.02f ||
+                                (Math.Abs(f - bestF) <= 0.02f &&
+                                 CenterDistanceSquared(r, normalCx, normalCy) < CenterDistanceSquared(best, normalCx, normalCy)))
+                            {
+                                best = r;
+                                bestF = f;
+                            }
+                        }
+
+                        if (!best.IsEmpty)
+                        {
+                            docked = true;
+                            targetFactor = Math.Max(0.25f, (float)Math.Round(bestF, 3));
+                            int physW = Math.Max(1, (int)Math.Round(fullW * targetFactor));
+                            int physH = Math.Max(1, (int)Math.Round(fullH * targetFactor));
+                            int ww = physW + pad * 2;
+                            int wh = physH + pad * 2;
+                            if (ww > best.Width || wh > best.Height)
+                            {
+                                targetFactor = Math.Max(0.2f, targetFactor - 0.004f);
+                                physW = Math.Max(1, (int)Math.Round(fullW * targetFactor));
+                                physH = Math.Max(1, (int)Math.Round(fullH * targetFactor));
+                                ww = physW + pad * 2;
+                                wh = physH + pad * 2;
+                            }
+                            int winLeft = best.Left + (best.Width - ww) / 2;
+                            int winTop = ClampLensAxis(desiredCenterY, best.Top, best.Bottom, wh);
+                            lensLeft = winLeft + pad;
+                            lensTop = winTop + pad;
+                        }
+                    }
+                }
+            }
+
+            if (Math.Abs(targetFactor - _dockFactor) > 0.0005f)
+            {
+                _dockFactor = targetFactor;
+                RebuildResources(scale);
+                rebuilt = true;
+            }
+        }
+
         // ---------- Rendering ----------
 
         private void RebuildResources(float scale)
@@ -637,9 +1027,12 @@ namespace MouseLens
             DisposeRenderResources();
 
             _renderScale = scale;
-            _physicalLensWidth = Math.Max(1, (int)Math.Round(_lensWidth * scale));
-            _physicalLensHeight = Math.Max(1, (int)Math.Round(_lensHeight * scale));
-            _shadowPad = Math.Max(16, (int)Math.Round(ShadowPadLogical * scale));
+            float dock = _dockFactor;
+            if (dock < 0.2f) dock = 0.2f;
+            if (dock > 1f) dock = 1f;
+            _physicalLensWidth = Math.Max(1, (int)Math.Round(_lensWidth * scale * dock));
+            _physicalLensHeight = Math.Max(1, (int)Math.Round(_lensHeight * scale * dock));
+            _shadowPad = ShadowPadForScale(scale);
             _windowWidth = _physicalLensWidth + _shadowPad * 2;
             _windowHeight = _physicalLensHeight + _shadowPad * 2;
             _shapeRect = new RectangleF(_shadowPad, _shadowPad, _physicalLensWidth, _physicalLensHeight);
@@ -650,9 +1043,15 @@ namespace MouseLens
             _normalBorderLayer = BuildBorderLayer(false);
             _frozenBorderLayer = BuildBorderLayer(true);
 
-            _zoomFont = new Font("Microsoft YaHei UI", 10.5f * scale, FontStyle.Bold, GraphicsUnit.Point);
-            _frozenFont = new Font("Microsoft YaHei UI", 8.8f * scale, FontStyle.Bold, GraphicsUnit.Point);
-            _errorFont = new Font("Microsoft YaHei UI", 9.5f * scale, FontStyle.Regular, GraphicsUnit.Point);
+            float uiScale = scale * Math.Max(0.55f, dock);
+            _zoomFont = new Font("Microsoft YaHei UI", 10.5f * uiScale, FontStyle.Bold, GraphicsUnit.Point);
+            _frozenFont = new Font("Microsoft YaHei UI", 8.8f * uiScale, FontStyle.Bold, GraphicsUnit.Point);
+            _errorFont = new Font("Microsoft YaHei UI", 9.5f * uiScale, FontStyle.Regular, GraphicsUnit.Point);
+        }
+
+        private static int ShadowPadForScale(float scale)
+        {
+            return Math.Max(16, (int)Math.Round(ShadowPadLogical * scale));
         }
 
         private void CreateDibSurface(int width, int height)
@@ -896,42 +1295,91 @@ namespace MouseLens
         {
             if (!_visible || _disposed) return;
 
-            int lensLeft;
-            int lensTop;
-            int focalX;
-            int focalY;
-
             if (_editMode)
             {
-                lensLeft = _previewLeft;
-                lensTop = _previewTop;
-                focalX = lensLeft + _physicalLensWidth / 2;
-                focalY = lensTop + _physicalLensHeight / 2;
+                RenderMagnifiedFrame(_previewLeft, _previewTop,
+                    _previewLeft + _physicalLensWidth / 2,
+                    _previewTop + _physicalLensHeight / 2, true);
+                return;
+            }
+
+            Native.POINT cursor;
+            if (!Native.GetCursorPos(out cursor)) return;
+            Native.RECT monitor;
+            Native.RECT work;
+            float scale;
+            GetMonitorLayout(cursor, out monitor, out work, out scale);
+            if (Math.Abs(scale - _renderScale) > 0.01f)
+            {
+                RebuildResources(scale);
+            }
+            RefreshShellOverlay(cursor, work, scale);
+
+            int desiredX = cursor.X;
+            int desiredY = cursor.Y;
+            if (_frozen && _frozenAnchorValid)
+            {
+                desiredX = _frozenAnchorCenterX;
+                desiredY = _frozenAnchorCenterY;
+            }
+
+            int lensLeft;
+            int lensTop;
+            bool docked;
+            bool rebuilt;
+            ResolvePlacement(desiredX, desiredY, monitor, work, scale, out lensLeft, out lensTop, out docked, out rebuilt);
+
+            if (_frozen && _frozenAnchorValid)
+            {
+                RenderFrozenFrame(lensLeft, lensTop, docked);
+                return;
+            }
+
+            RenderMagnifiedFrame(lensLeft, lensTop, cursor.X, cursor.Y, docked);
+        }
+
+        private void RenderFrozenFrame(int lensLeft, int lensTop, bool docked)
+        {
+            if (_frozenFrame == null || _surface == null) return;
+            using (Graphics g = Graphics.FromImage(_surface))
+            {
+                g.Clear(Color.Transparent);
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(_frozenFrame,
+                    new Rectangle(0, 0, _windowWidth, _windowHeight),
+                    new Rectangle(0, 0, _frozenFrame.Width, _frozenFrame.Height),
+                    GraphicsUnit.Pixel);
+            }
+            Present(lensLeft - _shadowPad, lensTop - _shadowPad);
+            _lastLensLeft = lensLeft;
+            _lastLensTop = lensTop;
+            _lastDocked = docked;
+            UpdateTopmostIfDue();
+        }
+
+        private void RenderMagnifiedFrame(int lensLeft, int lensTop, int focalX, int focalY, bool centerFocal)
+        {
+            // Focal point relative to the lens interior. Normally it is the cursor; near a screen
+            // edge the lens slides inward so the cursor sits off-centre; when docked beside the
+            // Start menu the lens is away from the cursor, so centre the cursor in the lens.
+            int dx;
+            int dy;
+            if (centerFocal)
+            {
+                dx = _physicalLensWidth / 2;
+                dy = _physicalLensHeight / 2;
             }
             else
             {
-                Native.POINT cursor;
-                if (!Native.GetCursorPos(out cursor)) return;
-                float scale;
-                Native.RECT work = GetMonitorMetrics(cursor, out scale);
-                if (Math.Abs(scale - _renderScale) > 0.01f)
-                {
-                    RebuildResources(scale);
-                }
-                lensLeft = ClampLensAxis(cursor.X, work.Left, work.Right, _physicalLensWidth);
-                lensTop = ClampLensAxis(cursor.Y, work.Top, work.Bottom, _physicalLensHeight);
-                focalX = cursor.X;
-                focalY = cursor.Y;
+                dx = focalX - lensLeft;
+                dy = focalY - lensTop;
+                if (dx < 0) dx = 0;
+                if (dx > _physicalLensWidth - 1) dx = _physicalLensWidth - 1;
+                if (dy < 0) dy = 0;
+                if (dy > _physicalLensHeight - 1) dy = _physicalLensHeight - 1;
             }
-
-            // Focal point relative to the lens interior. Normally it is the cursor; near a screen
-            // edge the lens slides inward so the cursor sits off-centre; in edit mode it is the centre.
-            int dx = focalX - lensLeft;
-            int dy = focalY - lensTop;
-            if (dx < 0) dx = 0;
-            if (dx > _physicalLensWidth - 1) dx = _physicalLensWidth - 1;
-            if (dy < 0) dy = 0;
-            if (dy > _physicalLensHeight - 1) dy = _physicalLensHeight - 1;
 
             // Capture exactly the pixels needed to fill the lens around the focal point.
             int leftPx = (int)Math.Ceiling(dx / _zoom);
@@ -989,7 +1437,14 @@ namespace MouseLens
             }
 
             Present(lensLeft - _shadowPad, lensTop - _shadowPad);
+            _lastLensLeft = lensLeft;
+            _lastLensTop = lensTop;
+            _lastDocked = centerFocal && !_editMode;
+            UpdateTopmostIfDue();
+        }
 
+        private void UpdateTopmostIfDue()
+        {
             long nowMs = _clock.ElapsedMilliseconds;
             if (nowMs - _lastTopmostMs >= 1000)
             {
@@ -1111,7 +1566,7 @@ namespace MouseLens
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
-            float scale = _renderScale;
+            float scale = _renderScale * Math.Max(0.55f, _dockFactor);
             double remaining = (_zoomBadgeUntil - now).TotalMilliseconds;
             if (remaining > 0.0)
             {
@@ -1274,6 +1729,7 @@ namespace MouseLens
             _editMode = false;
             _visible = false;
             Native.ReleaseCapture();
+            DisposeFrozenFrame();
             DisposeRenderResources();
             if (_textFormat != null) _textFormat.Dispose();
             if (_window != null && _window.Handle != IntPtr.Zero)
